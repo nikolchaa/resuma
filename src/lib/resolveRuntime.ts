@@ -47,22 +47,6 @@ function normalizeModel(model: string): string {
     .replace(/[^a-z0-9]/gi, "");
 }
 
-function normalizePlatform(name: string): string {
-  const lower = name.toLowerCase();
-  if (lower.includes("windows")) return "windows";
-  if (
-    lower.includes("linux") ||
-    lower.includes("fedora") ||
-    lower.includes("arch") ||
-    lower.includes("debian") ||
-    lower.includes("ubuntu")
-  ) {
-    return "linux";
-  }
-  if (lower.includes("mac") || lower.includes("darwin")) return "macos";
-  return "unknown";
-}
-
 /**
  * Adapters a runtime decision may be scored against, in priority order
  * (discrete > integrated > unknown-with-vulkan). Software drivers such as the
@@ -80,7 +64,8 @@ export function getRuntimes(system: SystemInfo): {
   runtime: RuntimeEntry;
   status: CompatibilityStatus;
 }[] {
-  const platform = normalizePlatform(system.os.name);
+  // Not the name: many Linux distributions' names don't say Linux.
+  const platform = system.os.family;
   const arch = system.os.arch;
   const candidates = candidateGpus(system);
   const typedRuntimes = runtimes as RuntimeEntry[];

@@ -45,6 +45,8 @@ type RamSummary = { sizeMb: number };
 type OsSummary = {
   name: string;
   version: string;
+  /** "windows", "linux" or "macos", or "" while unknown. */
+  family: string;
   /**
    * CPU architecture this build of the app runs as ("x64", "arm64"), or ""
    * while unknown. Runtimes must match it.
@@ -84,7 +86,7 @@ const defaultSystemInfo: SystemInfo = {
   gpus: [],
   gpu: placeholderGpu,
   ram: { sizeMb: 0 },
-  os: { name: "Detecting...", version: "Detecting...", arch: "" },
+  os: { name: "Detecting...", version: "Detecting...", family: "", arch: "" },
 };
 
 const SystemContext = createContext<SystemInfo | null>(null);
@@ -94,13 +96,14 @@ export function SystemProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     async function fetchSystem() {
-      const [cpus, gpus, ram, os, arch] = await Promise.all([
+      const [cpus, gpus, ram, os] = await Promise.all([
         getCpuInfo(),
         getGpuInfo({ detail: "capabilities" }),
         getMemoryInfo(),
         getOsInfo(),
-        invoke<string>("app_arch").catch(() => ""),
       ]);
+      // After the scan, so CI's start-up check (see app_arch) covers it too.
+      const arch = await invoke<string>("app_arch").catch(() => "");
       const cpu = cpus[0];
 
       const summaries: GpuSummary[] = (gpus ?? []).map((gpu) => ({
@@ -131,7 +134,7 @@ export function SystemProvider({ children }: { children: ReactNode }) {
         gpus: summaries,
         gpu: primary,
         ram: { sizeMb: ram.totalMb },
-        os: { name: os.name, version: os.version, arch },
+        os: { name: os.name, version: os.version, family: os.family, arch },
       });
     }
 
