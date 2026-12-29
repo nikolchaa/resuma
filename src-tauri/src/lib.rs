@@ -105,6 +105,17 @@ async fn download_and_extract(
         };
         discard_staging();
 
+        // A model shows as installed as soon as its folder exists, so a
+        // failed download must not leave the folder behind. Only a model
+        // that was already there, and hasn't been written over, is kept.
+        let had_model = no_extract && base_dir.exists();
+        let discard_failed = |overwritten: bool| {
+            if no_extract && (overwritten || !had_model) {
+                let _ = fs::remove_dir_all(&base_dir);
+            }
+            discard_staging();
+        };
+
         if let Err(e) = fs::create_dir_all(&download_dir) {
             let _ = window.emit(
                 &format!("download_error:{}", asset_name),
@@ -141,14 +152,21 @@ async fn download_and_extract(
             last_file_path = Some(file_path.clone());
             downloaded_files.push(file_path.clone());
 
-            let response = match client.get(url).send().await {
+            // An error answer (a broken link, a model that needs a login) is
+            // a failed download: its text must not be saved as the file.
+            let response = match client
+                .get(url)
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+            {
                 Ok(res) => res,
                 Err(e) => {
+                    discard_failed(false);
                     let _ = window.emit(
                         &format!("download_error:{}", asset_name),
                         format!("Download failed: {e}"),
                     );
-                    discard_staging();
                     return;
                 }
             };
@@ -160,11 +178,11 @@ async fn download_and_extract(
             let mut file = match File::create(&file_path) {
                 Ok(f) => f,
                 Err(e) => {
+                    discard_failed(false);
                     let _ = window.emit(
                         &format!("download_error:{}", asset_name),
                         format!("Failed to create file: {e}"),
                     );
-                    discard_staging();
                     return;
                 }
             };
@@ -173,11 +191,14 @@ async fn download_and_extract(
                 match item {
                     Ok(chunk) => {
                         if let Err(e) = file.write_all(&chunk) {
+                            // Closed first: an open file can keep Windows
+                            // from deleting its folder.
+                            drop(file);
+                            discard_failed(true);
                             let _ = window.emit(
                                 &format!("download_error:{}", asset_name),
                                 format!("Failed writing file: {e}"),
                             );
-                            discard_staging();
                             return;
                         }
                         downloaded_total += chunk.len() as u64;
@@ -190,11 +211,12 @@ async fn download_and_extract(
                             window.emit(&format!("download_progress:{}", asset_name), progress);
                     }
                     Err(e) => {
+                        drop(file);
+                        discard_failed(true);
                         let _ = window.emit(
                             &format!("download_error:{}", asset_name),
                             format!("Download stream error: {e}"),
                         );
-                        discard_staging();
                         return;
                     }
                 }
