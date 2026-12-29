@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { BaseDirectory, readDir, remove } from "@tauri-apps/plugin-fs";
 import {
@@ -124,16 +125,26 @@ export function HfModelBrowser({ onChanged }: Props) {
   const refreshInstalled = useCallback(async () => {
     try {
       const entries = await readDir("models", { baseDir: BaseDirectory.AppData });
-      const names = entries
+      const folders = entries
         .filter((e) => e.name && e.isDirectory)
         .map((e) => e.name as string);
+      // A model that's still downloading has a folder too.
+      const finished = await Promise.all(
+        folders.map((name) => checkAssetReady("models", name))
+      );
+      const names = folders.filter((_, i) => finished[i]);
       setInstalled(names);
       onChanged?.(names);
 
       setStatusMap((prev) => {
         const next = { ...prev };
-        for (const name of names) {
-          next[name] = { state: "ready", progress: 100 };
+        for (const name of folders) {
+          if (prev[name]?.state === "downloading") continue;
+          // An idle one gets a watcher as well, which picks up a download
+          // that was started before this page was opened.
+          next[name] = names.includes(name)
+            ? { state: "ready", progress: 100 }
+            : { state: "idle", progress: 0 };
         }
         return next;
       });
@@ -254,10 +265,14 @@ export function HfModelBrowser({ onChanged }: Props) {
     variant: GgufVariant,
     folder: string
   ) => {
-    setStatusMap((prev) => ({
-      ...prev,
-      [folder]: { state: "downloading", progress: 0 },
-    }));
+    // Rendered at once, so its watcher is listening before the download
+    // starts: one that fails right away (offline, say) would go unnoticed.
+    flushSync(() =>
+      setStatusMap((prev) => ({
+        ...prev,
+        [folder]: { state: "downloading", progress: 0 },
+      }))
+    );
 
     try {
       await invoke("download_and_extract", {
@@ -637,7 +652,8 @@ function VariantRow({
     return () => {
       cancelled = true;
     };
-  }, [folder]);
+    // Checked again once a download finishes or the model is deleted.
+  }, [folder, state?.state]);
 
   const busy = state?.state === "downloading";
 

@@ -1,8 +1,9 @@
 use futures_util::StreamExt;
 use reqwest::Client;
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tauri::async_runtime::spawn;
 use tauri::Emitter;
 use zip::ZipArchive;
@@ -78,7 +79,8 @@ async fn download_and_extract(
         // Runtime archives download into a staging folder and only replace
         // the installed runtime once every archive has arrived, so a failed
         // update or repair leaves the previous install working. Models
-        // download straight into their folder.
+        // download into their own folder, under unfinished names (see
+        // PART_EXTENSION).
         let download_dir = if no_extract {
             base_dir.clone()
         } else {
@@ -105,128 +107,31 @@ async fn download_and_extract(
         };
         discard_staging();
 
-        // A model shows as installed as soon as its folder exists, so a
-        // failed download must not leave the folder behind. Only a model
-        // that was already there, and hasn't been written over, is kept.
-        let had_model = no_extract && base_dir.exists();
-        let discard_failed = |overwritten: bool| {
-            if no_extract && (overwritten || !had_model) {
-                let _ = fs::remove_dir_all(&base_dir);
-            }
-            discard_staging();
-        };
-
-        if let Err(e) = fs::create_dir_all(&download_dir) {
-            let _ = window.emit(
-                &format!("download_error:{}", asset_name),
-                format!("Failed to create directory: {e}"),
-            );
-            return;
-        }
-
-        // Sharded models and multi-archive runtimes download several files
-        // into one folder; progress is reported across every byte. Sizes are
-        // asked for up front so the bar does not jump back when the next
-        // file starts; any unknown size is added once its download begins.
         let client = Client::new();
-        let mut known_sizes: Vec<Option<u64>> = Vec::with_capacity(asset_urls.len());
-        for url in &asset_urls {
-            let size = match client.head(url).send().await {
-                Ok(res) if res.status().is_success() => res
-                    .headers()
-                    .get(reqwest::header::CONTENT_LENGTH)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<u64>().ok()),
-                _ => None,
-            };
-            known_sizes.push(size);
-        }
-        let mut grand_total: u64 = known_sizes.iter().flatten().sum();
-        let mut downloaded_total: u64 = 0;
-        let mut last_file_path: Option<PathBuf> = None;
-        let mut downloaded_files: Vec<PathBuf> = Vec::new();
-
-        for (index, url) in asset_urls.iter().enumerate() {
-            let filename = url.split('/').last().unwrap_or("download.zip");
-            let file_path = download_dir.join(filename);
-            last_file_path = Some(file_path.clone());
-            downloaded_files.push(file_path.clone());
-
-            // An error answer (a broken link, a model that needs a login) is
-            // a failed download: its text must not be saved as the file.
-            let response = match client
-                .get(url)
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-            {
-                Ok(res) => res,
-                Err(e) => {
-                    discard_failed(false);
-                    let _ = window.emit(
-                        &format!("download_error:{}", asset_name),
-                        format!("Download failed: {e}"),
-                    );
-                    return;
+        let downloaded = download_files(&client, &asset_urls, &download_dir, no_extract, |progress| {
+            let _ = window.emit(&format!("download_progress:{}", asset_name), progress);
+        })
+        .await;
+        let downloaded = match downloaded {
+            Ok(parts) if no_extract => finish_model(parts).await,
+            other => other,
+        };
+        let downloaded_files = match downloaded {
+            Ok(files) => files,
+            Err(e) => {
+                if no_extract {
+                    discard_parts(&base_dir);
                 }
-            };
-
-            if known_sizes[index].is_none() {
-                grand_total += response.content_length().unwrap_or(0);
+                discard_staging();
+                let _ = window.emit(&format!("download_error:{}", asset_name), e);
+                return;
             }
-            let mut stream = response.bytes_stream();
-            let mut file = match File::create(&file_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    discard_failed(false);
-                    let _ = window.emit(
-                        &format!("download_error:{}", asset_name),
-                        format!("Failed to create file: {e}"),
-                    );
-                    return;
-                }
-            };
-
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(chunk) => {
-                        if let Err(e) = file.write_all(&chunk) {
-                            // Closed first: an open file can keep Windows
-                            // from deleting its folder.
-                            drop(file);
-                            discard_failed(true);
-                            let _ = window.emit(
-                                &format!("download_error:{}", asset_name),
-                                format!("Failed writing file: {e}"),
-                            );
-                            return;
-                        }
-                        downloaded_total += chunk.len() as u64;
-                        let progress = if grand_total > 0 {
-                            (downloaded_total as f64 / grand_total as f64) * 100.0
-                        } else {
-                            0.0
-                        };
-                        let _ =
-                            window.emit(&format!("download_progress:{}", asset_name), progress);
-                    }
-                    Err(e) => {
-                        drop(file);
-                        discard_failed(true);
-                        let _ = window.emit(
-                            &format!("download_error:{}", asset_name),
-                            format!("Download stream error: {e}"),
-                        );
-                        return;
-                    }
-                }
-            }
-        }
+        };
 
         let _ = window.emit(
             &format!("download_complete:{}", asset_name),
-            last_file_path
-                .as_ref()
+            downloaded_files
+                .last()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
         );
@@ -292,6 +197,171 @@ async fn download_and_extract(
     });
 
     Ok(())
+}
+
+/// Downloads `urls` into `dir` and returns the files in the same order.
+/// `on_progress` gets the progress across all of them, in percent.
+async fn download_files(
+    client: &Client,
+    urls: &[String],
+    dir: &Path,
+    is_model: bool,
+    on_progress: impl Fn(f64),
+) -> Result<Vec<PathBuf>, String> {
+    // Sharded models and multi-archive runtimes download several files
+    // into one folder; progress is reported across every byte. Sizes are
+    // asked for up front so the bar does not jump back when the next
+    // file starts; any unknown size is added once its download begins.
+    let mut known_sizes: Vec<Option<u64>> = Vec::with_capacity(urls.len());
+    for url in urls {
+        let size = match client.head(url).send().await {
+            Ok(res) if res.status().is_success() => res
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok()),
+            _ => None,
+        };
+        known_sizes.push(size);
+    }
+    let mut grand_total: u64 = known_sizes.iter().flatten().sum();
+    let mut downloaded_total: u64 = 0;
+    // Every file stays open until the last one is in, so a model's finished
+    // parts stay locked too.
+    let mut downloaded: Vec<(PathBuf, File)> = Vec::with_capacity(urls.len());
+
+    for (index, url) in urls.iter().enumerate() {
+        let filename = url.split('/').last().unwrap_or("download.zip");
+
+        // An error answer (a broken link, a model that needs a login) is
+        // a failed download: its text must not be saved as the file.
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|e| format!("Download failed: {e}"))?;
+
+        if known_sizes[index].is_none() {
+            grand_total += response.content_length().unwrap_or(0);
+        }
+
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to create directory: {e}"))?;
+        let (file_path, mut file) = if is_model {
+            let part = dir.join(format!("{filename}.{PART_EXTENSION}"));
+            let file = create_part(&part)?;
+            (part, file)
+        } else {
+            let archive = dir.join(filename);
+            let file = File::create(&archive).map_err(|e| format!("Failed to create file: {e}"))?;
+            (archive, file)
+        };
+
+        let mut stream = response.bytes_stream();
+        while let Some(item) = stream.next().await {
+            let chunk = item.map_err(|e| format!("Download stream error: {e}"))?;
+            file.write_all(&chunk).map_err(|e| format!("Failed writing file: {e}"))?;
+            downloaded_total += chunk.len() as u64;
+            on_progress(if grand_total > 0 {
+                (downloaded_total as f64 / grand_total as f64) * 100.0
+            } else {
+                0.0
+            });
+        }
+        downloaded.push((file_path, file));
+    }
+
+    Ok(downloaded.into_iter().map(|(path, _)| path).collect())
+}
+
+/// Added to the names of a model's files until all of them have arrived. A
+/// model counts as installed once it has a .gguf file, so a download that
+/// failed, or that closing Resuma cut off, never does.
+const PART_EXTENSION: &str = "resuma-part";
+
+/// Creates an unfinished model file, locked for as long as it's open: a
+/// second download of the model, or another Resuma window starting up, must
+/// not touch it.
+fn create_part(path: &Path) -> Result<File, String> {
+    let failed = |e: io::Error| format!("Failed to create file: {e}");
+    // Emptied only once it's locked, as another download may be writing to it.
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(failed)?;
+    if let Err(TryLockError::WouldBlock) = file.try_lock() {
+        return Err("This model is already being downloaded.".to_string());
+    }
+    file.set_len(0).map_err(failed)?;
+    Ok(file)
+}
+
+/// Gives a downloaded model's files their real names, which makes it count
+/// as installed. Files of an earlier download are replaced.
+async fn finish_model(parts: Vec<PathBuf>) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::with_capacity(parts.len());
+    let mut added = Vec::new();
+    for part in parts {
+        let file = part.with_extension("");
+        let is_new = !file.exists();
+        if let Err(e) = rename_new_file(&part, &file).await {
+            // Some of its files alone would count as installed too.
+            for file in added {
+                let _ = fs::remove_file(file);
+            }
+            return Err(format!("Failed to save the model: {e}"));
+        }
+        if is_new {
+            added.push(file.clone());
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// Renames a file that was only just written. A virus scanner can hold on to
+/// a new file for a moment, so this keeps trying for a few seconds.
+async fn rename_new_file(from: &Path, to: &Path) -> io::Result<()> {
+    for _ in 0..10 {
+        if fs::rename(from, to).is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    fs::rename(from, to)
+}
+
+/// Deletes a model's unfinished files, and its folder if nothing else is in
+/// it. Files that are downloading right now are locked and stay.
+fn discard_parts(model_dir: &Path) {
+    let Ok(entries) = fs::read_dir(model_dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if path.extension().is_some_and(|ext| ext == PART_EXTENSION)
+            && File::open(&path).is_ok_and(|file| file.try_lock().is_ok())
+        {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    // Checked first: Windows removes a link to a folder even if that folder
+    // still has files in it.
+    if fs::read_dir(model_dir).is_ok_and(|mut left| left.next().is_none()) {
+        let _ = fs::remove_dir(model_dir);
+    }
+}
+
+/// Deletes what's left of model downloads that were cut off by closing
+/// Resuma: they can't be continued, and the app doesn't list them.
+fn discard_unfinished_models(app_data: &Path) {
+    for library in ["models", "rerankers"] {
+        let folders = fs::read_dir(app_data.join(library));
+        for model in folders.into_iter().flatten().flatten() {
+            discard_parts(&model.path());
+        }
+    }
 }
 
 /// File in a runtime folder holding the llama.cpp build it was extracted
@@ -445,7 +515,8 @@ async fn install_gpu_kernels(client: &Client, base_dir: &PathBuf, download_dir: 
 
 /// True when the asset folder exists and holds every `required_files` entry
 /// (e.g. the CUDA runtime's cudart DLLs, which ship in a separate archive
-/// that older app versions never downloaded).
+/// that older app versions never downloaded). A model also needs its .gguf
+/// file, which only appears once its download has finished.
 #[tauri::command]
 async fn check_asset_ready(
     asset_type: String,
@@ -456,7 +527,7 @@ async fn check_asset_ready(
     let base_dir = dirs::data_dir()
         .ok_or_else(|| "Failed to find data directory".to_string())?
         .join("com.resuma.app")
-        .join(asset_type)
+        .join(&asset_type)
         .join(asset_name);
 
     let version_matches = match version {
@@ -467,6 +538,7 @@ async fn check_asset_ready(
     };
 
     Ok(base_dir.exists()
+        && (asset_type == "runtimes" || llm::find_gguf_file(&base_dir).is_some())
         && version_matches
         && required_files
             .unwrap_or_default()
@@ -581,6 +653,12 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             std::thread::spawn(appimage::integrate);
 
+            std::thread::spawn(|| {
+                if let Ok(app_data) = llm::get_app_data_path() {
+                    discard_unfinished_models(&app_data);
+                }
+            });
+
             // Start-up check for CI (RESUMA_SMOKE_TEST set): exit with 0 once
             // the frontend has loaded and called in, or with 1 if it hasn't
             // within a minute (a missing library, a WebView that won't start).
@@ -659,6 +737,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
 
     #[test]
     fn extracts_tar_gz_runtimes_and_removes_the_archive() {
@@ -685,6 +764,98 @@ mod tests {
         extract_archive(&archive, &dir).unwrap();
         assert!(dir.join("llama-b12675").join("llama-completion").is_file());
         assert!(!archive.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    const WEIGHTS: &str = "GGUF weights";
+
+    /// Stands in for a download site: "gone" files get an error answer, "cut"
+    /// ones break off midway, and any other name is a small file.
+    fn download_site() -> String {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut lines = io::BufReader::new(&stream).lines().map_while(Result::ok);
+                let request = lines.next().unwrap_or_default();
+                lines.take_while(|header| !header.is_empty()).for_each(drop);
+                let (status, length) = if request.contains("gone") {
+                    ("404 Not Found", WEIGHTS.len())
+                } else if request.contains("cut") {
+                    ("200 OK", WEIGHTS.len() * 100)
+                } else {
+                    ("200 OK", WEIGHTS.len())
+                };
+                let body = if request.starts_with("HEAD") { "" } else { WEIGHTS };
+                let _ = write!(
+                    &stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+            }
+        });
+        address
+    }
+
+    #[test]
+    fn a_model_counts_as_installed_only_once_all_of_it_has_arrived() {
+        let dir = std::env::temp_dir().join(format!("resuma-model-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let model = dir.join("model");
+        let site = download_site();
+        let download = |files: &[&str]| {
+            let urls: Vec<String> = files.iter().map(|file| format!("{site}/{file}")).collect();
+            tauri::async_runtime::block_on(download_files(&Client::new(), &urls, &model, true, |_| {}))
+        };
+
+        // An error answer or a lost connection leaves nothing behind.
+        for files in [&["gone.gguf"][..], &["cut.gguf"], &["a-1.gguf", "gone-2.gguf"]] {
+            assert!(download(files).is_err(), "{files:?}");
+            assert!(llm::find_gguf_file(&model).is_none(), "{files:?}");
+            discard_parts(&model);
+            assert!(!model.exists(), "{files:?}");
+        }
+
+        let parts = download(&["a-1.gguf", "a-2.gguf"]).unwrap();
+        assert!(llm::find_gguf_file(&model).is_none());
+        let files = tauri::async_runtime::block_on(finish_model(parts)).unwrap();
+        assert_eq!(files, [model.join("a-1.gguf"), model.join("a-2.gguf")]);
+        assert_eq!(fs::read_to_string(&files[1]).unwrap(), WEIGHTS);
+
+        // When downloading it again fails, the installed model stays.
+        assert!(download(&["a-1.gguf", "cut-2.gguf"]).is_err());
+        discard_parts(&model);
+        let mut left: Vec<PathBuf> = fs::read_dir(&model).unwrap().flatten().map(|entry| entry.path()).collect();
+        left.sort();
+        assert_eq!(left, files);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_up_clears_only_the_downloads_that_were_cut_off() {
+        let dir = std::env::temp_dir().join(format!("resuma-cut-off-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let part = |model: &str| models.join(model).join(format!("model.gguf.{PART_EXTENSION}"));
+        for model in ["cut-off", "installed", "downloading"] {
+            fs::create_dir_all(models.join(model)).unwrap();
+            fs::write(part(model), WEIGHTS).unwrap();
+        }
+        let installed = models.join("installed").join("model.gguf");
+        fs::write(&installed, WEIGHTS).unwrap();
+        // As if by another Resuma window.
+        let running = create_part(&part("downloading")).unwrap();
+
+        discard_unfinished_models(&dir);
+        assert!(!models.join("cut-off").exists());
+        assert!(!part("installed").exists());
+        assert!(installed.exists());
+        assert!(part("downloading").exists());
+        // It can't be started a second time either.
+        assert!(create_part(&part("downloading")).is_err());
+
+        drop(running);
+        discard_unfinished_models(&dir);
+        assert!(!models.join("downloading").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
