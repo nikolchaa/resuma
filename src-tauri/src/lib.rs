@@ -586,8 +586,8 @@ static FRONTEND_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// The CPU architecture this build of the app runs as: "x64", "arm64", or
 /// Rust's own name for anything else. llama.cpp runtimes must match it.
-/// The frontend asks for it as soon as it starts, so it also marks the
-/// frontend as up.
+/// The frontend asks for it once it has scanned the hardware, so it also
+/// marks the frontend as up.
 #[tauri::command]
 fn app_arch() -> &'static str {
     FRONTEND_UP.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -660,8 +660,9 @@ pub fn run() {
             });
 
             // Start-up check for CI (RESUMA_SMOKE_TEST set): exit with 0 once
-            // the frontend has loaded and called in, or with 1 if it hasn't
-            // within a minute (a missing library, a WebView that won't start).
+            // the frontend has loaded, scanned the hardware and called in, or
+            // with 1 if it hasn't within a minute (a missing library, a
+            // WebView that won't start, a scan that fails).
             if std::env::var_os("RESUMA_SMOKE_TEST").is_some() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -674,7 +675,7 @@ pub fn run() {
                         }
                         std::thread::sleep(std::time::Duration::from_millis(200));
                     }
-                    eprintln!("[smoke] the frontend didn't start within a minute");
+                    eprintln!("[smoke] the frontend didn't start and scan the hardware within a minute");
                     // Not handle.exit(1): the event loop can end the process
                     // with 0 whatever code it's given, which hid a WebKit
                     // crash on Linux. Nothing has started a child process yet.

@@ -94,13 +94,14 @@ export function SystemProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     async function fetchSystem() {
-      const [cpus, gpus, ram, os, arch] = await Promise.all([
+      const [cpus, gpus, ram, os] = await Promise.all([
         getCpuInfo(),
         getGpuInfo({ detail: "capabilities" }),
         getMemoryInfo(),
         getOsInfo(),
-        invoke<string>("app_arch").catch(() => ""),
       ]);
+      // After the scan, so CI's start-up check (see app_arch) covers it too.
+      const arch = await invoke<string>("app_arch").catch(() => "");
       const cpu = cpus[0];
 
       const summaries: GpuSummary[] = (gpus ?? []).map((gpu) => ({
